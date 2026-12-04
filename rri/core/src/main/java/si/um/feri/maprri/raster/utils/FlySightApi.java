@@ -1,7 +1,8 @@
 package si.um.feri.maprri.raster.utils;
 
-import org.json.JSONArray;
-import org.json.JSONObject;
+import com.badlogic.gdx.utils.JsonReader;
+import com.badlogic.gdx.utils.JsonValue;
+import com.badlogic.gdx.utils.JsonWriter;
 
 import java.io.BufferedReader;
 import java.io.IOException;
@@ -9,19 +10,26 @@ import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
-import java.net.URL;
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 
 public class FlySightApi {
 
-    public static final String DEFAULT_BASE_URL = "http://68.210.204.107";
+    public static final String DEFAULT_BASE_URL = "http://localhost:3000";
 
     private final String baseUrl;
     private String token;
 
     public FlySightApi(String baseUrl) {
+        URI uri = URI.create(baseUrl);
+        String host = uri.getHost();
+        boolean loopback = "localhost".equalsIgnoreCase(host) || "127.0.0.1".equals(host) || "[::1]".equals(host);
+        if (host == null || uri.getRawUserInfo() != null || uri.getRawQuery() != null || uri.getRawFragment() != null
+            || !("https".equalsIgnoreCase(uri.getScheme()) || ("http".equalsIgnoreCase(uri.getScheme()) && loopback))) {
+            throw new IllegalArgumentException("FLYSIGHT_API_URL must use HTTPS, except for a local loopback backend.");
+        }
         this.baseUrl = baseUrl.endsWith("/") ? baseUrl.substring(0, baseUrl.length() - 1) : baseUrl;
     }
 
@@ -31,18 +39,18 @@ public class FlySightApi {
     }
 
     public void login(String email, String password) throws IOException {
-        JSONObject body = new JSONObject();
-        body.put("email", email);
-        body.put("password", password);
+        JsonValue body = new JsonValue(JsonValue.ValueType.object);
+        body.addChild("email", new JsonValue(email));
+        body.addChild("password", new JsonValue(password));
 
         HttpURLConnection connection = open("/auth/login", "POST");
         connection.setRequestProperty("Content-Type", "application/json");
         connection.setDoOutput(true);
         try (OutputStream out = connection.getOutputStream()) {
-            out.write(body.toString().getBytes(StandardCharsets.UTF_8));
+            out.write(body.toJson(JsonWriter.OutputType.json).getBytes(StandardCharsets.UTF_8));
         }
 
-        JSONObject response = new JSONObject(readResponse(connection));
+        JsonValue response = new JsonReader().parse(readResponse(connection));
         token = response.getString("token");
     }
 
@@ -54,20 +62,21 @@ public class FlySightApi {
         HttpURLConnection connection = open("/api/visualization/observations", "GET");
         connection.setRequestProperty("Authorization", "Bearer " + token);
 
-        JSONArray rows = new JSONObject(readResponse(connection)).getJSONArray("observations");
+        JsonValue rows = new JsonReader().parse(readResponse(connection)).get("observations");
+        if (rows == null || !rows.isArray()) throw new IOException("Missing observations array");
         List<Observation> observations = new ArrayList<>();
-        for (int i = 0; i < rows.length(); i++) {
-            JSONObject row = rows.getJSONObject(i);
-            double lat = row.optDouble("latitude");
-            double lng = row.optDouble("longitude");
-            if (Double.isNaN(lat) || Double.isNaN(lng)) {
+        for (JsonValue row : rows) {
+            double lat = row.getDouble("latitude", Double.NaN);
+            double lng = row.getDouble("longitude", Double.NaN);
+            if (!Double.isFinite(lat) || !Double.isFinite(lng) || Math.abs(lat) > 85.051129 || Math.abs(lng) > 180) {
                 continue;
             }
             observations.add(new Observation(
-                row.optLong("observationId"),
-                row.optString("speciesName", ""),
-                row.optString("locationName", ""),
-                row.optInt("observedCount", 1),
+                row.getLong("observationId", 0),
+                row.getString("speciesName", ""),
+                row.getString("locationName", ""),
+                row.getString("eventDate", ""),
+                row.getInt("observedCount", 1),
                 new Geolocation(lat, lng)
             ));
         }
@@ -75,7 +84,8 @@ public class FlySightApi {
     }
 
     private HttpURLConnection open(String path, String method) throws IOException {
-        HttpURLConnection connection = (HttpURLConnection) new URL(baseUrl + path).openConnection();
+        HttpURLConnection connection = (HttpURLConnection) URI.create(baseUrl + path).toURL().openConnection();
+        connection.setInstanceFollowRedirects(false);
         connection.setRequestMethod(method);
         connection.setRequestProperty("Accept", "application/json");
         connection.setConnectTimeout(10000);
@@ -84,14 +94,15 @@ public class FlySightApi {
     }
 
     private static String readResponse(HttpURLConnection connection) throws IOException {
-        int status = connection.getResponseCode();
-        InputStream stream = status >= 400 ? connection.getErrorStream() : connection.getInputStream();
-        String text = stream == null ? "" : readAll(stream);
-        connection.disconnect();
-        if (status >= 400) {
-            throw new IOException("HTTP " + status + " " + connection.getURL().getPath() + ": " + text);
+        try {
+            int status = connection.getResponseCode();
+            if (status < 200 || status >= 300) {
+                throw new IOException("HTTP " + status + " " + connection.getURL().getPath());
+            }
+            return readAll(connection.getInputStream());
+        } finally {
+            connection.disconnect();
         }
-        return text;
     }
 
     private static String readAll(InputStream stream) throws IOException {
@@ -110,13 +121,15 @@ public class FlySightApi {
         public final long id;
         public final String speciesName;
         public final String locationName;
+        public final String eventDate;
         public final int observedCount;
         public final Geolocation geolocation;
 
-        public Observation(long id, String speciesName, String locationName, int observedCount, Geolocation geolocation) {
+        public Observation(long id, String speciesName, String locationName, String eventDate, int observedCount, Geolocation geolocation) {
             this.id = id;
             this.speciesName = speciesName;
             this.locationName = locationName;
+            this.eventDate = eventDate;
             this.observedCount = observedCount;
             this.geolocation = geolocation;
         }

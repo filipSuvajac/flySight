@@ -6,38 +6,53 @@ import com.badlogic.gdx.Input;
 import com.badlogic.gdx.graphics.Color;
 import com.badlogic.gdx.graphics.OrthographicCamera;
 import com.badlogic.gdx.graphics.Texture;
+import com.badlogic.gdx.graphics.g2d.BitmapFont;
+import com.badlogic.gdx.graphics.g2d.GlyphLayout;
+import com.badlogic.gdx.graphics.g2d.SpriteBatch;
 import com.badlogic.gdx.graphics.g2d.TextureRegion;
 import com.badlogic.gdx.graphics.glutils.ShapeRenderer;
 import com.badlogic.gdx.input.GestureDetector;
 import com.badlogic.gdx.maps.MapLayers;
 import com.badlogic.gdx.maps.tiled.TiledMap;
-import com.badlogic.gdx.maps.tiled.TiledMapRenderer;
 import com.badlogic.gdx.maps.tiled.TiledMapTileLayer;
 import com.badlogic.gdx.maps.tiled.renderers.OrthogonalTiledMapRenderer;
 import com.badlogic.gdx.maps.tiled.tiles.StaticTiledMapTile;
 import com.badlogic.gdx.math.MathUtils;
+import com.badlogic.gdx.math.Matrix4;
+import com.badlogic.gdx.math.Rectangle;
 import com.badlogic.gdx.math.Vector2;
 import com.badlogic.gdx.math.Vector3;
+import com.badlogic.gdx.utils.Align;
 import com.badlogic.gdx.utils.ScreenUtils;
 
 import java.io.IOException;
-import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 
 import si.um.feri.maprri.raster.utils.Constants;
 import si.um.feri.maprri.raster.utils.FlySightApi;
 import si.um.feri.maprri.raster.utils.Geolocation;
+import si.um.feri.maprri.raster.utils.Keys;
 import si.um.feri.maprri.raster.utils.MapRasterTiles;
 import si.um.feri.maprri.raster.utils.ZoomXY;
 
 public class RasterMap extends ApplicationAdapter implements GestureDetector.GestureListener {
 
+    private static final float MARKER_RADIUS = 10f;
+    private static final float PANEL_MARGIN = 16f;
+    private static final float PANEL_PADDING = 14f;
+    private static final Color PANEL_COLOR = new Color(0.10f, 0.15f, 0.18f, 1f);
+
     private ShapeRenderer shapeRenderer;
+    private SpriteBatch batch;
+    private BitmapFont font;
     private Vector3 touchPosition;
+    private final Matrix4 screenProjection = new Matrix4();
+    private final GlyphLayout panelText = new GlyphLayout();
+    private final Rectangle panelBounds = new Rectangle();
 
     private TiledMap tiledMap;
-    private TiledMapRenderer tiledMapRenderer;
+    private OrthogonalTiledMapRenderer tiledMapRenderer;
     private OrthographicCamera camera;
 
     private Texture[] mapTiles;
@@ -47,11 +62,14 @@ public class RasterMap extends ApplicationAdapter implements GestureDetector.Ges
     private final Geolocation CENTER_GEOLOCATION =
         new Geolocation(46.25, 15.05);
 
-    private volatile List<FlySightApi.Observation> observations = Collections.emptyList();
+    private List<FlySightApi.Observation> observations = Collections.emptyList();
+    private FlySightApi.Observation selectedObservation;
 
     @Override
     public void create() {
         shapeRenderer = new ShapeRenderer();
+        batch = new SpriteBatch();
+        font = new BitmapFont();
 
         camera = new OrthographicCamera();
         camera.setToOrtho(false, Constants.MAP_WIDTH, Constants.MAP_HEIGHT);
@@ -63,14 +81,17 @@ public class RasterMap extends ApplicationAdapter implements GestureDetector.Ges
 
         touchPosition = new Vector3();
 
-        try {
-            //in most cases, geolocation won't be in the center of the tile because tile borders are predetermined (geolocation can be at the corner of a tile)
-            ZoomXY centerTile = MapRasterTiles.getTileNumber(CENTER_GEOLOCATION.lat, CENTER_GEOLOCATION.lng, Constants.ZOOM);
-            mapTiles = MapRasterTiles.getRasterTileZone(centerTile, Constants.NUM_TILES);
-            //you need the beginning tile (tile on the top left corner) to convert geolocation to a location in pixels.
-            beginTile = new ZoomXY(Constants.ZOOM, centerTile.x - ((Constants.NUM_TILES - 1) / 2), centerTile.y - ((Constants.NUM_TILES - 1) / 2));
-        } catch (IOException e) {
-            e.printStackTrace();
+        ZoomXY centerTile = MapRasterTiles.getTileNumber(CENTER_GEOLOCATION.lat, CENTER_GEOLOCATION.lng, Constants.ZOOM);
+        int radius = (Constants.NUM_TILES - 1) / 2;
+        beginTile = new ZoomXY(Constants.ZOOM, centerTile.x - radius, centerTile.y - radius);
+        if (Keys.GEOAPIFY == null || Keys.GEOAPIFY.trim().isEmpty()) {
+            Gdx.app.log("FlySight", "No GEOAPIFY_API_KEY set; starting without map tiles.");
+        } else {
+            try {
+                mapTiles = MapRasterTiles.getRasterTileZone(centerTile, Constants.NUM_TILES);
+            } catch (IOException | RuntimeException e) {
+                Gdx.app.error("FlySight", "Could not load map tiles; continuing without them.");
+            }
         }
 
         tiledMap = new TiledMap();
@@ -81,7 +102,9 @@ public class RasterMap extends ApplicationAdapter implements GestureDetector.Ges
         for (int j = Constants.NUM_TILES - 1; j >= 0; j--) {
             for (int i = 0; i < Constants.NUM_TILES; i++) {
                 TiledMapTileLayer.Cell cell = new TiledMapTileLayer.Cell();
-                cell.setTile(new StaticTiledMapTile(new TextureRegion(mapTiles[index], MapRasterTiles.TILE_SIZE, MapRasterTiles.TILE_SIZE)));
+                if (mapTiles != null) {
+                    cell.setTile(new StaticTiledMapTile(new TextureRegion(mapTiles[index])));
+                }
                 layer.setCell(i, j, cell);
                 index++;
             }
@@ -89,15 +112,14 @@ public class RasterMap extends ApplicationAdapter implements GestureDetector.Ges
         layers.add(layer);
 
         tiledMapRenderer = new OrthogonalTiledMapRenderer(tiledMap);
-
         loadObservations();
     }
 
     private void loadObservations() {
         final String email = System.getenv("FLYSIGHT_EMAIL");
         final String password = System.getenv("FLYSIGHT_PASSWORD");
-        if (email == null || password == null) {
-            Gdx.app.error("FlySight", "FLYSIGHT_EMAIL and FLYSIGHT_PASSWORD must be set");
+        if (email == null || email.trim().isEmpty() || password == null || password.isEmpty()) {
+            Gdx.app.log("FlySight", "Map only: set FLYSIGHT_EMAIL and FLYSIGHT_PASSWORD to load observations.");
             return;
         }
 
@@ -111,12 +133,12 @@ public class RasterMap extends ApplicationAdapter implements GestureDetector.Ges
                     Gdx.app.postRunnable(new Runnable() {
                         @Override
                         public void run() {
-                            observations = Collections.unmodifiableList(new ArrayList<>(loaded));
+                            observations = Collections.unmodifiableList(loaded);
                             Gdx.app.log("FlySight", "Loaded " + loaded.size() + " observations");
                         }
                     });
                 } catch (Exception e) {
-                    Gdx.app.error("FlySight", "Failed to load observations", e);
+                    Gdx.app.error("FlySight", "Failed to load observations: " + e.getMessage());
                 }
             }
         }, "flysight-observations");
@@ -131,37 +153,104 @@ public class RasterMap extends ApplicationAdapter implements GestureDetector.Ges
         handleInput();
 
         camera.update();
+        handleObservationClick();
 
         tiledMapRenderer.setView(camera);
         tiledMapRenderer.render();
 
         drawMarkers();
+        if (selectedObservation != null) {
+            drawObservationPanel();
+        }
     }
 
     private void drawMarkers() {
-        List<FlySightApi.Observation> current = observations;
-        if (beginTile == null || current.isEmpty()) {
-            return;
-        }
-
         shapeRenderer.setProjectionMatrix(camera.combined);
         shapeRenderer.begin(ShapeRenderer.ShapeType.Filled);
-        for (FlySightApi.Observation observation : current) {
-            Geolocation location = observation.geolocation;
-            Vector2 marker = MapRasterTiles.getPixelPosition(location.lat, location.lng, beginTile.x, beginTile.y);
-            if (marker.x < 0 || marker.y < 0 || marker.x > Constants.MAP_WIDTH || marker.y > Constants.MAP_HEIGHT) {
-                continue;
-            }
-            shapeRenderer.setColor(Color.WHITE);
-            shapeRenderer.circle(marker.x, marker.y, 7);
-            shapeRenderer.setColor(Color.RED);
-            shapeRenderer.circle(marker.x, marker.y, 5);
+        for (FlySightApi.Observation observation : observations) {
+            Vector2 marker = getMarkerPosition(observation);
+            if (!isOnMap(marker)) continue;
+            shapeRenderer.setColor(observation == selectedObservation ? Color.YELLOW : Color.RED);
+            shapeRenderer.circle(marker.x, marker.y, MARKER_RADIUS);
         }
         shapeRenderer.end();
     }
 
+    private Vector2 getMarkerPosition(FlySightApi.Observation observation) {
+        return MapRasterTiles.getPixelPosition(observation.geolocation.lat, observation.geolocation.lng, beginTile.x, beginTile.y);
+    }
+
+    private boolean isOnMap(Vector2 marker) {
+        return marker.x >= 0 && marker.x <= Constants.MAP_WIDTH
+            && marker.y >= 0 && marker.y <= Constants.MAP_HEIGHT;
+    }
+
+    private void handleObservationClick() {
+        if (!Gdx.input.isButtonJustPressed(Input.Buttons.LEFT)) {
+            return;
+        }
+
+        int x = Gdx.input.getX();
+        int y = Gdx.input.getY();
+        if (selectedObservation != null && panelBounds.contains(x, Gdx.graphics.getHeight() - y)) {
+            return;
+        }
+
+        camera.unproject(touchPosition.set(x, y, 0));
+        selectedObservation = null;
+        for (int i = observations.size() - 1; i >= 0; i--) {
+            FlySightApi.Observation observation = observations.get(i);
+            Vector2 marker = getMarkerPosition(observation);
+            if (isOnMap(marker) && marker.dst2(touchPosition.x, touchPosition.y) <= MARKER_RADIUS * MARKER_RADIUS) {
+                selectedObservation = observation;
+                updateObservationPanel(Gdx.graphics.getWidth(), Gdx.graphics.getHeight());
+                break;
+            }
+        }
+    }
+
+    @Override
+    public void resize(int width, int height) {
+        screenProjection.setToOrtho2D(0, 0, width, height);
+        if (selectedObservation != null) {
+            updateObservationPanel(width, height);
+        }
+    }
+
+    private void updateObservationPanel(int width, int height) {
+        FlySightApi.Observation observation = selectedObservation;
+        String details = "Vrsta: " + observation.speciesName
+            + "\nLokacija: " + observation.locationName
+            + "\nDatum: " + (observation.eventDate.isEmpty() ? "ni podatka" : observation.eventDate)
+            + "\nOsebki: " + observation.observedCount;
+        float panelWidth = Math.min(280f, width - 2 * PANEL_MARGIN);
+        panelText.setText(font, details, Color.WHITE, panelWidth - 2 * PANEL_PADDING, Align.left, true);
+        float panelHeight = panelText.height + 2 * PANEL_PADDING;
+        panelBounds.set(PANEL_MARGIN, height - PANEL_MARGIN - panelHeight, panelWidth, panelHeight);
+    }
+
+    private void drawObservationPanel() {
+        shapeRenderer.setProjectionMatrix(screenProjection);
+        shapeRenderer.begin(ShapeRenderer.ShapeType.Filled);
+        shapeRenderer.setColor(PANEL_COLOR);
+        shapeRenderer.rect(panelBounds.x, panelBounds.y, panelBounds.width, panelBounds.height);
+        shapeRenderer.end();
+
+        batch.setProjectionMatrix(screenProjection);
+        batch.begin();
+        font.draw(batch, panelText, panelBounds.x + PANEL_PADDING, panelBounds.y + panelBounds.height - PANEL_PADDING);
+        batch.end();
+    }
+
     @Override
     public void dispose() {
+        tiledMapRenderer.dispose();
+        tiledMap.dispose();
+        if (mapTiles != null) {
+            for (Texture tile : mapTiles) tile.dispose();
+        }
+        font.dispose();
+        batch.dispose();
         shapeRenderer.dispose();
     }
 
