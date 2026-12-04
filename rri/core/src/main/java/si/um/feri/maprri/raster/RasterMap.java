@@ -21,8 +21,12 @@ import com.badlogic.gdx.math.Vector3;
 import com.badlogic.gdx.utils.ScreenUtils;
 
 import java.io.IOException;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
 
 import si.um.feri.maprri.raster.utils.Constants;
+import si.um.feri.maprri.raster.utils.FlySightApi;
 import si.um.feri.maprri.raster.utils.Geolocation;
 import si.um.feri.maprri.raster.utils.MapRasterTiles;
 import si.um.feri.maprri.raster.utils.ZoomXY;
@@ -43,8 +47,7 @@ public class RasterMap extends ApplicationAdapter implements GestureDetector.Ges
     private final Geolocation CENTER_GEOLOCATION =
         new Geolocation(46.25, 15.05);
 
-    // test marker
-    private final Geolocation MARKER_GEOLOCATION = new Geolocation(46.559070, 15.638100);
+    private volatile List<FlySightApi.Observation> observations = Collections.emptyList();
 
     @Override
     public void create() {
@@ -86,6 +89,39 @@ public class RasterMap extends ApplicationAdapter implements GestureDetector.Ges
         layers.add(layer);
 
         tiledMapRenderer = new OrthogonalTiledMapRenderer(tiledMap);
+
+        loadObservations();
+    }
+
+    private void loadObservations() {
+        final String email = System.getenv("FLYSIGHT_EMAIL");
+        final String password = System.getenv("FLYSIGHT_PASSWORD");
+        if (email == null || password == null) {
+            Gdx.app.error("FlySight", "FLYSIGHT_EMAIL and FLYSIGHT_PASSWORD must be set");
+            return;
+        }
+
+        Thread thread = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    FlySightApi api = FlySightApi.fromEnvironment();
+                    api.login(email, password);
+                    final List<FlySightApi.Observation> loaded = api.fetchObservations();
+                    Gdx.app.postRunnable(new Runnable() {
+                        @Override
+                        public void run() {
+                            observations = Collections.unmodifiableList(new ArrayList<>(loaded));
+                            Gdx.app.log("FlySight", "Loaded " + loaded.size() + " observations");
+                        }
+                    });
+                } catch (Exception e) {
+                    Gdx.app.error("FlySight", "Failed to load observations", e);
+                }
+            }
+        }, "flysight-observations");
+        thread.setDaemon(true);
+        thread.start();
     }
 
     @Override
@@ -103,12 +139,24 @@ public class RasterMap extends ApplicationAdapter implements GestureDetector.Ges
     }
 
     private void drawMarkers() {
-        Vector2 marker = MapRasterTiles.getPixelPosition(MARKER_GEOLOCATION.lat, MARKER_GEOLOCATION.lng, beginTile.x, beginTile.y);
+        List<FlySightApi.Observation> current = observations;
+        if (beginTile == null || current.isEmpty()) {
+            return;
+        }
 
         shapeRenderer.setProjectionMatrix(camera.combined);
-        shapeRenderer.setColor(Color.RED);
         shapeRenderer.begin(ShapeRenderer.ShapeType.Filled);
-        shapeRenderer.circle(marker.x, marker.y, 10);
+        for (FlySightApi.Observation observation : current) {
+            Geolocation location = observation.geolocation;
+            Vector2 marker = MapRasterTiles.getPixelPosition(location.lat, location.lng, beginTile.x, beginTile.y);
+            if (marker.x < 0 || marker.y < 0 || marker.x > Constants.MAP_WIDTH || marker.y > Constants.MAP_HEIGHT) {
+                continue;
+            }
+            shapeRenderer.setColor(Color.WHITE);
+            shapeRenderer.circle(marker.x, marker.y, 7);
+            shapeRenderer.setColor(Color.RED);
+            shapeRenderer.circle(marker.x, marker.y, 5);
+        }
         shapeRenderer.end();
     }
 
