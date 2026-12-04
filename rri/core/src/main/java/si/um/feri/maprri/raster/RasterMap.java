@@ -6,6 +6,9 @@ import com.badlogic.gdx.Input;
 import com.badlogic.gdx.graphics.Color;
 import com.badlogic.gdx.graphics.OrthographicCamera;
 import com.badlogic.gdx.graphics.Texture;
+import com.badlogic.gdx.graphics.g2d.BitmapFont;
+import com.badlogic.gdx.graphics.g2d.GlyphLayout;
+import com.badlogic.gdx.graphics.g2d.SpriteBatch;
 import com.badlogic.gdx.graphics.g2d.TextureRegion;
 import com.badlogic.gdx.graphics.glutils.ShapeRenderer;
 import com.badlogic.gdx.input.GestureDetector;
@@ -16,11 +19,16 @@ import com.badlogic.gdx.maps.tiled.TiledMapTileLayer;
 import com.badlogic.gdx.maps.tiled.renderers.OrthogonalTiledMapRenderer;
 import com.badlogic.gdx.maps.tiled.tiles.StaticTiledMapTile;
 import com.badlogic.gdx.math.MathUtils;
+import com.badlogic.gdx.math.Matrix4;
+import com.badlogic.gdx.math.Rectangle;
 import com.badlogic.gdx.math.Vector2;
 import com.badlogic.gdx.math.Vector3;
+import com.badlogic.gdx.utils.Align;
 import com.badlogic.gdx.utils.ScreenUtils;
 
 import java.io.IOException;
+import java.util.Collections;
+import java.util.List;
 
 import si.um.feri.maprri.raster.utils.Constants;
 import si.um.feri.maprri.raster.utils.Geolocation;
@@ -29,8 +37,18 @@ import si.um.feri.maprri.raster.utils.ZoomXY;
 
 public class RasterMap extends ApplicationAdapter implements GestureDetector.GestureListener {
 
+    private static final float MARKER_RADIUS = 10f;
+    private static final float PANEL_MARGIN = 16f;
+    private static final float PANEL_PADDING = 14f;
+    private static final Color PANEL_COLOR = new Color(0.10f, 0.15f, 0.18f, 1f);
+
     private ShapeRenderer shapeRenderer;
+    private SpriteBatch batch;
+    private BitmapFont font;
     private Vector3 touchPosition;
+    private final Matrix4 screenProjection = new Matrix4();
+    private final GlyphLayout panelText = new GlyphLayout();
+    private final Rectangle panelBounds = new Rectangle();
 
     private TiledMap tiledMap;
     private TiledMapRenderer tiledMapRenderer;
@@ -43,12 +61,16 @@ public class RasterMap extends ApplicationAdapter implements GestureDetector.Ges
     private final Geolocation CENTER_GEOLOCATION =
         new Geolocation(46.25, 15.05);
 
-    // test marker
-    private final Geolocation MARKER_GEOLOCATION = new Geolocation(46.559070, 15.638100);
+    private final List<BirdObservation> observations = Collections.singletonList(
+        new BirdObservation("Kos", "Maribor", "2026-12-03", 3, 46.559070, 15.638100)
+    );
+    private BirdObservation selectedObservation;
 
     @Override
     public void create() {
         shapeRenderer = new ShapeRenderer();
+        batch = new SpriteBatch();
+        font = new BitmapFont();
 
         camera = new OrthographicCamera();
         camera.setToOrtho(false, Constants.MAP_WIDTH, Constants.MAP_HEIGHT);
@@ -95,25 +117,93 @@ public class RasterMap extends ApplicationAdapter implements GestureDetector.Ges
         handleInput();
 
         camera.update();
+        handleObservationClick();
 
         tiledMapRenderer.setView(camera);
         tiledMapRenderer.render();
 
         drawMarkers();
+        if (selectedObservation != null) {
+            drawObservationPanel();
+        }
     }
 
     private void drawMarkers() {
-        Vector2 marker = MapRasterTiles.getPixelPosition(MARKER_GEOLOCATION.lat, MARKER_GEOLOCATION.lng, beginTile.x, beginTile.y);
-
         shapeRenderer.setProjectionMatrix(camera.combined);
-        shapeRenderer.setColor(Color.RED);
         shapeRenderer.begin(ShapeRenderer.ShapeType.Filled);
-        shapeRenderer.circle(marker.x, marker.y, 10);
+        for (BirdObservation observation : observations) {
+            Vector2 marker = getMarkerPosition(observation);
+            shapeRenderer.setColor(observation == selectedObservation ? Color.YELLOW : Color.RED);
+            shapeRenderer.circle(marker.x, marker.y, MARKER_RADIUS);
+        }
         shapeRenderer.end();
+    }
+
+    private Vector2 getMarkerPosition(BirdObservation observation) {
+        return MapRasterTiles.getPixelPosition(observation.latitude, observation.longitude, beginTile.x, beginTile.y);
+    }
+
+    private void handleObservationClick() {
+        if (!Gdx.input.isButtonJustPressed(Input.Buttons.LEFT)) {
+            return;
+        }
+
+        int x = Gdx.input.getX();
+        int y = Gdx.input.getY();
+        if (selectedObservation != null && panelBounds.contains(x, Gdx.graphics.getHeight() - y)) {
+            return;
+        }
+
+        camera.unproject(touchPosition.set(x, y, 0));
+        selectedObservation = null;
+        for (int i = observations.size() - 1; i >= 0; i--) {
+            BirdObservation observation = observations.get(i);
+            Vector2 marker = getMarkerPosition(observation);
+            if (marker.dst2(touchPosition.x, touchPosition.y) <= MARKER_RADIUS * MARKER_RADIUS) {
+                selectedObservation = observation;
+                updateObservationPanel(Gdx.graphics.getWidth(), Gdx.graphics.getHeight());
+                break;
+            }
+        }
+    }
+
+    @Override
+    public void resize(int width, int height) {
+        screenProjection.setToOrtho2D(0, 0, width, height);
+        if (selectedObservation != null) {
+            updateObservationPanel(width, height);
+        }
+    }
+
+    private void updateObservationPanel(int width, int height) {
+        BirdObservation observation = selectedObservation;
+        String details = "Vrsta: " + observation.speciesName
+            + "\nLokacija: " + observation.locationName
+            + "\nDatum: " + observation.eventDate
+            + "\nOsebki: " + observation.observedCount;
+        float panelWidth = Math.min(280f, width - 2 * PANEL_MARGIN);
+        panelText.setText(font, details, Color.WHITE, panelWidth - 2 * PANEL_PADDING, Align.left, true);
+        float panelHeight = panelText.height + 2 * PANEL_PADDING;
+        panelBounds.set(PANEL_MARGIN, height - PANEL_MARGIN - panelHeight, panelWidth, panelHeight);
+    }
+
+    private void drawObservationPanel() {
+        shapeRenderer.setProjectionMatrix(screenProjection);
+        shapeRenderer.begin(ShapeRenderer.ShapeType.Filled);
+        shapeRenderer.setColor(PANEL_COLOR);
+        shapeRenderer.rect(panelBounds.x, panelBounds.y, panelBounds.width, panelBounds.height);
+        shapeRenderer.end();
+
+        batch.setProjectionMatrix(screenProjection);
+        batch.begin();
+        font.draw(batch, panelText, panelBounds.x + PANEL_PADDING, panelBounds.y + panelBounds.height - PANEL_PADDING);
+        batch.end();
     }
 
     @Override
     public void dispose() {
+        font.dispose();
+        batch.dispose();
         shapeRenderer.dispose();
     }
 
